@@ -2516,9 +2516,93 @@ pub fn rustdesk_interval(i: Interval) -> ThrottledInterval {
 }
 
 pub fn load_custom_client() {
+    load_custom_client_inner();
+    ensure_default_server_options();
+}
+
+/// True for a plain-text `custom.txt` (`host=...` / `key=...` lines).
+///
+/// Upstream only accepts an RSA-signed, base64 payload in `custom.txt`, which an
+/// operator without the upstream signing key cannot produce. We additionally
+/// accept plain `key=value` lines as a local fallback, see
+/// [`ensure_default_server_options`].
+fn is_plain_server_config(data: &str) -> bool {
+    data.lines()
+        .any(|l| l.trim().to_ascii_lowercase().starts_with("host="))
+}
+
+/// Read `host=` / `key=` out of the plain-text `custom.txt` next to the executable.
+fn read_plain_server_config() -> Option<(String, String)> {
+    let path = std::env::current_exe()
+        .ok()
+        .and_then(|x| x.parent().map(|x| x.to_path_buf()))?;
+    #[cfg(target_os = "macos")]
+    let path = path.join("../Resources");
+    let data = std::fs::read_to_string(path.join("custom.txt")).ok()?;
+    let data = data.trim();
+    if !is_plain_server_config(data) {
+        return None;
+    }
+    let mut host = String::default();
+    let mut key = String::default();
+    for line in data.lines() {
+        let line = line.trim();
+        let line_lower = line.to_ascii_lowercase();
+        if line_lower.starts_with("host=") {
+            host = line[5..].trim().to_owned();
+        } else if line_lower.starts_with("key=") {
+            key = line[4..].trim().to_owned();
+        }
+    }
+    if host.is_empty() && key.is_empty() {
+        None
+    } else {
+        Some((host, key))
+    }
+}
+
+/// Seed the rendezvous server and public key into the local options
+/// (idempotent, only when the user has not configured them yet).
+///
+/// Why: `Config::get_option("custom-rendezvous-server")` has a higher priority
+/// than the compiled-in `RENDEZVOUS_SERVERS`, and the Flutter "ID/Relay Server"
+/// dialog only reads the runtime options, never the compiled-in constants. So a
+/// build that hardcodes `RENDEZVOUS_SERVERS`/`RS_PUB_KEY` connects to the custom
+/// server but shows empty fields in the UI, which makes users believe the custom
+/// server is not embedded at all. Writing the defaults once makes both the UI and
+/// the connection deterministic, and the user can still override them in the UI.
+pub fn ensure_default_server_options() {
+    let mut host = config::RENDEZVOUS_SERVERS
+        .first()
+        .map(|s| s.to_string())
+        .unwrap_or_default();
+    let mut key = config::RS_PUB_KEY.to_owned();
+    // A plain-text custom.txt next to the executable wins over the compiled-in
+    // defaults, so an operator can re-point the client without a rebuild.
+    if let Some((file_host, file_key)) = read_plain_server_config() {
+        if !file_host.is_empty() {
+            host = file_host;
+        }
+        if !file_key.is_empty() {
+            key = file_key;
+        }
+    }
+    if !host.trim().is_empty() && Config::get_option("custom-rendezvous-server").is_empty() {
+        Config::set_option("custom-rendezvous-server".to_owned(), host.trim().to_owned());
+        log::info!("Default rendezvous server written to options: {}", host);
+    }
+    if !key.is_empty() && Config::get_option("key").is_empty() {
+        Config::set_option("key".to_owned(), key.clone());
+        log::info!("Default rendezvous public key written to options");
+    }
+}
+
+fn load_custom_client_inner() {
     #[cfg(debug_assertions)]
     if let Ok(data) = std::fs::read_to_string("./custom.txt") {
-        read_custom_client(data.trim());
+        if !is_plain_server_config(data.trim()) {
+            read_custom_client(data.trim());
+        }
         return;
     }
     let Some(path) = std::env::current_exe().map_or(None, |x| x.parent().map(|x| x.to_path_buf()))
@@ -2533,7 +2617,10 @@ pub fn load_custom_client() {
             log::error!("Failed to read custom client config");
             return;
         };
-        read_custom_client(&data.trim());
+        let data = data.trim();
+        if !is_plain_server_config(data) {
+            read_custom_client(data);
+        }
     }
 }
 
